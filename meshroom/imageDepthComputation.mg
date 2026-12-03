@@ -7,7 +7,11 @@
             "CopyFiles": "1.3",
             "Marigold": "2.0"
         },
-        "template": true
+        "template": true,
+        "templateInfo": {
+            "category": "Image Processing",
+            "icon": "image"
+        }
     },
     "graph": {
         "CameraInit_1": {
