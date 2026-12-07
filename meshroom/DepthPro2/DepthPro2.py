@@ -156,6 +156,32 @@ class DepthPro2(desc.Node):
             description="Save additional PNG images for depth map.",
             value=False,
         ),
+        desc.BoolParam(
+            name="outputPointCloud",
+            label="Output Point Cloud",
+            description="Save the depth map as a colored point cloud (.abc, 1 pixel out of 4 in each direction, sky removed), "
+                        "displayed as points in the 3D viewer.",
+            value=False,
+            enabled=lambda node: node.outputDepth.value,
+        ),
+        desc.FloatParam(
+            name="pointCloudMaxDistance",
+            label="Point Cloud Max Distance",
+            description="Points farther than this distance (in meters, along the ray) are removed from the point cloud. "
+                        "The depth map is not affected.",
+            value=1000.0,
+            range=(1.0, 10000.0, 1.0),
+            enabled=lambda node: node.outputDepth.value and node.outputPointCloud.value,
+        ),
+        desc.FloatParam(
+            name="pointCloudMaxDepthJump",
+            label="Point Cloud Max Depth Jump",
+            description="Points whose distance differs from one of their 4 neighboring points by more than this ratio of their distance "
+                        "are removed from the point cloud. It removes the flying pixels at depth edges. The depth map is not affected.",
+            value=0.05,
+            range=(0.0, 1.0, 0.01),
+            enabled=lambda node: node.outputDepth.value and node.outputPointCloud.value,
+        ),
         desc.IntParam(
             name="blockSize",
             label="Block Size",
@@ -195,6 +221,13 @@ class DepthPro2(desc.Node):
             semantic="image",
             value="{nodeCacheFolder}/depth_vis_<FILESTEM>.png",
             enabled=lambda node: node.outputDepth.value and node.saveVisuImages.value,
+        ),
+        desc.File(
+            name="pointCloud",
+            label="Point Cloud",
+            description="Output colored point cloud.",
+            value="{nodeCacheFolder}/pointCloud_<FILESTEM>.abc",
+            enabled=lambda node: node.outputDepth.value and node.outputPointCloud.value,
         ),
         desc.File(
             name="Focal",
@@ -280,6 +313,12 @@ class DepthPro2(desc.Node):
             # Focals are in pixels of the full resolution image; the network sees them multiplied by scale
             scale = RESOLUTION_SCALES[chunk.node.processingResolution.value]
             net_focal = lambda f: None if f is None else f * scale
+            point_cloud = chunk.node.outputDepth.value and chunk.node.outputPointCloud.value
+            if point_cloud:
+                from pyalicevision import sfmData, sfmDataIO
+                point_cloud_data = sfmData.SfMData()
+                if not sfmDataIO.load(point_cloud_data, chunk.node.inputImages.value, sfmDataIO.VIEWS | sfmDataIO.INTRINSICS | sfmDataIO.EXTRINSICS):
+                    raise RuntimeError(f"Cannot load {chunk.node.inputImages.value}.")
             # Filled lazily by frames(): the video stream yields its predictions with a delay
             frame_infos = []
 
@@ -383,6 +422,9 @@ class DepthPro2(desc.Node):
                         updated.open(depth_file_path, spec)
                         updated.write_image(pixels)
                         updated.close()
+                        if point_cloud:
+                            save_point_cloud(point_cloud_data, image_path, pixels, chunk.node.pointCloudMaxDistance.value,
+                                             chunk.node.pointCloudMaxDepthJump.value, str(outputDirPath / ("pointCloud_" + image_stem + ".abc")))
                     if chunk.node.outputDepth.value and chunk.node.saveVisuImages.value:
                         from matplotlib import pyplot as plt
                         cmap = plt.get_cmap("turbo")
@@ -392,6 +434,60 @@ class DepthPro2(desc.Node):
             chunk.logger.info("DepthPro2 end")
         finally:
             chunk.logManager.end()
+
+
+POINT_CLOUD_STEP = 4  # 1 pixel out of 4 in each direction: ~600k points for a 4K image
+
+
+def save_point_cloud(data, image_path, distance, max_distance, max_depth_jump, output_path):
+    """
+    Save the depth map as the colored landmarks of data in an .abc file.
+    distance: (H, W, 1) distance along the ray, as read from the depth EXR (raw image frame, no orientation, no PAR).
+    """
+    from pyalicevision import sfmData, sfmDataIO, geometry
+    from img_proc import image
+    import numpy as np
+
+    h, w = distance.shape[:2]
+    ys, xs = np.mgrid[0:h:POINT_CLOUD_STEP, 0:w:POINT_CLOUD_STEP]
+    d = distance[::POINT_CLOUD_STEP, ::POINT_CLOUD_STEP, 0].astype(np.float64)
+    # Flying pixels at depth edges: largest relative jump to the 4 neighboring points (the sky jumps to inf or to the half max)
+    pad = np.pad(d, 1, mode="edge")
+    neighbors = np.stack([pad[:-2, 1:-1], pad[2:, 1:-1], pad[1:-1, :-2], pad[1:-1, 2:]])
+    with np.errstate(invalid="ignore", divide="ignore"):
+        jump = np.max(np.abs(neighbors - d) / d, axis=0)
+    # max_distance also removes the infinite sky, clamped to the half max by the storage
+    valid = np.isfinite(d) & (d > 0) & (d <= max_distance) & (jump <= max_depth_jump)
+    xs, ys, d = xs[valid], ys[valid], d[valid]
+
+    # Same back-projection as the 3D viewer for depth maps: C + normalize(iCam * p) * distance
+    rays = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64) @ np.reshape(image_path[4], (3, 3)).T
+    points = np.asarray(image_path[3]) + rays / np.linalg.norm(rays, axis=1, keepdims=True) * d[:, np.newaxis]
+
+    img = image.loadImage(str(image_path[0]), applyOrientation=False)[0]  # sRGB in [0, 1], raw frame as the EXR
+    if img.shape[:2] != (h, w):
+        raise ValueError(f"Point cloud: {image_path[0]} is {img.shape[:2]}, its depth map is {(h, w)}.")
+    colors = img[ys, xs].astype(np.float64) * 255.0
+
+    landmarks = data.getLandmarks()
+    landmarks.clear()
+    for i in range(len(d)):
+        landmark = sfmData.Landmark()
+        landmark.setX(points[i])
+        landmark.setRgbVec3(colors[i])
+        landmarks[i] = landmark
+
+    view = data.getView(image_path[5])
+    add_pose = not data.existsPose(view)
+    if add_pose:
+        # Identity pose, as used for the depth map metadata
+        data.setAbsolutePose(view.getPoseId(), sfmData.CameraPose(geometry.Pose3(np.eye(3), np.zeros(3))))
+    saved = sfmDataIO.save(data, output_path, sfmDataIO.ALL)
+    if add_pose:
+        # data is reused for the next frames: keep only the pose of the current view
+        del data.getPoses()[view.getPoseId()]
+    if not saved:
+        raise RuntimeError(f"Cannot save {output_path}.")
 
 
 def get_image_paths_list(input_path):
@@ -429,7 +525,7 @@ def get_image_paths_list(input_path):
                     CArr = tuple(float(c) for c in np.asarray(center).flatten())
                     iCamArr = tuple(float(m) for m in (np.transpose(rotation) @ np.linalg.inv(K)).flatten())
 
-                    image_paths.append((Path(v.getImage().getImagePath()), focal_x_pix, fov_x_deg, CArr, iCamArr))
+                    image_paths.append((Path(v.getImage().getImagePath()), focal_x_pix, fov_x_deg, CArr, iCamArr, v.getViewId()))
 
             image_paths.sort(key=lambda x: x[0])
     else:
