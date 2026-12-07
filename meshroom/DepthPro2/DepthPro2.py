@@ -11,11 +11,40 @@ class DepthPro2BlockSize(desc.Parallelization):
         import math
 
         size = node.size
-        if node.attribute("blockSize").value:
+        # Video mode needs the whole sequence in one chunk for temporal consistency
+        if node.attribute("blockSize").value and node.attribute("inferenceMode").value == "Image":
             nbBlocks = int(math.ceil(float(size) / float(node.attribute("blockSize").value)))
             return node.attribute("blockSize").value, size, nbBlocks
         else:
             return size, size, 1
+
+
+MODEL_PRESETS = {"small": "depthpro2-s", "big": "depthpro2-b", "large": "depthpro2-l", "high": "depthpro2-h"}
+RESOLUTION_SCALES = {"Full": 1.0, "Half": 0.5, "Quarter": 0.25}
+
+# Largest window (Image mode counts as 1) fitting in a NORMAL (8GB) and an INTENSIVE (16GB) GPU, for 4K images,
+# per (processingResolution, modelSize). From peak memory measured for fp16 and fp32 (precision has little effect).
+# Peak GiB, image / video w4 / w8 / w16:
+#   Full:    small 4.4/5.8/8.2/11.5 (fp32 >16)  big 7.8/10.8/>16  large 10.4/>16  high >13.5/>16
+#   Half:    small 1.3/1.9/2.5/4.9  big 2.3/3.2/4.5/8.6  large 4.7/5.4/6.4/11.2  high 8.1/9.4/12.1/>16
+#   Quarter (+ w32): small 0.5/0.7/0.9/1.7/3.2  big 1.1/1.3/1.8/3.0/5.4  large 2.7/2.8/3.0/4.3/7.2  high 6.3/6.2/6.7/8.1/12.8
+# Windows above the measured ones (16, or 32 for Quarter) go to EXTREME.
+GPU_MAX_WINDOW = {
+    ("Full", "small"): (1, 8), ("Full", "big"): (0, 4), ("Full", "large"): (0, 1), ("Full", "high"): (0, 0),
+    ("Half", "small"): (16, 16), ("Half", "big"): (8, 16), ("Half", "large"): (8, 16), ("Half", "high"): (0, 8),
+    ("Quarter", "small"): (32, 32), ("Quarter", "big"): (32, 32), ("Quarter", "large"): (16, 32), ("Quarter", "high"): (8, 32),
+}
+
+
+def gpu_level(node):
+    """GPU level needed for 4K images, see GPU_MAX_WINDOW."""
+    window = node.window.value if node.inferenceMode.value == "Video" else 1
+    normal, intensive = GPU_MAX_WINDOW[(node.processingResolution.value, node.modelSize.value)]
+    if window <= normal:
+        return desc.Level.NORMAL
+    if window <= intensive:
+        return desc.Level.INTENSIVE
+    return desc.Level.EXTREME
 
 
 class DepthPro2(desc.Node):
@@ -24,7 +53,7 @@ class DepthPro2(desc.Node):
     """
     category = "Image Intrinsics"
 
-    gpu = desc.Level.INTENSIVE
+    gpu = gpu_level
 
     size = avpar.DynamicViewsSize("inputImages")
     parallelization = DepthPro2BlockSize()
@@ -39,9 +68,48 @@ class DepthPro2(desc.Node):
         desc.ChoiceParam(
             name="modelSize",
             label="Model Size",
-            description="DepthPro2 model size: s (24M params), b (97M), l (334M), h (872M, best quality).",
-            values=["s", "b", "l", "h"],
-            value="h",
+            description="DepthPro2 model size: small (24M params), big (97M), large (334M), high (872M, best quality).",
+            values=list(MODEL_PRESETS),
+            value="high",
+            exclusive=True,
+        ),
+        desc.ChoiceParam(
+            name="inferenceMode",
+            label="Inference Mode",
+            description="Image: each image is processed independently.\n"
+                        "Video: images (sorted by name) are processed as a sequence with sliding windows, "
+                        "giving temporally consistent depth and a single focal for the whole sequence. "
+                        "All images must have the same size.",
+            values=["Image", "Video"],
+            value="Image",
+            exclusive=True,
+        ),
+        desc.IntParam(
+            name="window",
+            label="Window",
+            description="Video mode: number of frames processed together. Lower it if the GPU runs out of memory.",
+            value=16,
+            range=(2, 64, 1),
+            advanced=True,
+            enabled=lambda node: node.inferenceMode.value == "Video",
+        ),
+        desc.IntParam(
+            name="overlap",
+            label="Overlap",
+            description="Video mode: number of frames shared by consecutive windows (must be lower than Window).",
+            value=4,
+            range=(0, 63, 1),
+            advanced=True,
+            enabled=lambda node: node.inferenceMode.value == "Video",
+        ),
+        desc.ChoiceParam(
+            name="processingResolution",
+            label="Processing Resolution",
+            description="Resolution at which the images are processed: Full, Half (width and height / 2) or "
+                        "Quarter (width and height / 4). Lower resolutions need less GPU memory and are faster, "
+                        "the depth maps are upscaled back to the original resolution before saving.",
+            values=list(RESOLUTION_SCALES),
+            value="Full",
             exclusive=True,
         ),
         desc.ChoiceParam(
@@ -94,6 +162,7 @@ class DepthPro2(desc.Node):
             value=50,
             description="Sets the number of images to process in one chunk. If set to 0, all images are processed at once.",
             range=(0, 1000, 1),
+            enabled=lambda node: node.inferenceMode.value == "Image",
         ),
         desc.ChoiceParam(
             name="verboseLevel",
@@ -131,7 +200,7 @@ class DepthPro2(desc.Node):
             name="Focal",
             label="Estimated Focal In Pixels",
             description="Focal used for the metric depth estimation in a JSON file.",
-            value="{nodeCacheFolder}/focal_px_<FILESTEM>.json",
+            value="{nodeCacheFolder}/focal_<FILESTEM>.json",
         ),
     ]
 
@@ -153,6 +222,13 @@ class DepthPro2(desc.Node):
         import json
         import os
         import numpy as np
+        import OpenImageIO as oiio
+
+        def resize(array, w, h, filtername=""):
+            """Resize a (H, W, C) float array with OIIO."""
+            buf = oiio.ImageBufAlgo.resize(oiio.ImageBuf(np.ascontiguousarray(array, dtype=np.float32)), filtername=filtername,
+                                           roi=oiio.ROI(0, w, 0, h, 0, 1, 0, array.shape[2]))
+            return buf.get_pixels(format=oiio.FLOAT)
 
         try:
             chunk.logManager.start(chunk.node.verboseLevel.value)
@@ -168,7 +244,7 @@ class DepthPro2(desc.Node):
             chunk.logger.info(f"Starting computation on chunk {chunk.range.iteration + 1}/{chunk.range.fullSize // chunk.range.blockSize + int(chunk.range.fullSize != chunk.range.blockSize)}...")
 
             # Initialize models
-            model_name = f"depthpro2-{chunk.node.modelSize.value}"
+            model_name = MODEL_PRESETS[chunk.node.modelSize.value]
             chunk.logger.info(f"Loading DepthPro2 model {model_name}...")
 
             # The FOV estimator is only needed when the focal is estimated by the network
@@ -188,47 +264,79 @@ class DepthPro2(desc.Node):
                 precision = torch.float16
             model, transform = create_model_and_transforms(config=config, device=device, precision=precision)
 
-            f_px = chunk.node.focalpix.value
+            def input_focal(image_path):
+                """Focal in pixels given to the network, None to let it estimate the focal."""
+                if not chunk.node.automaticFocalEstimation.value:
+                    return chunk.node.focalpix.value
+                if chunk.node.focalEstimationMode.value == "Metadata" and image_path[1] > 0:
+                    return image_path[1]
+                return None
 
             metadata_deep_model = {}
             metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DeepModelName"] = model_name
             metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DeepModelVersion"] = "2026.11.30"
 
-            for idx, _ in enumerate(chunk_image_paths):
-                with torch.no_grad():
-                    img, h_ori, w_ori, pixelAspectRatio, orientation = image.loadImage(str(chunk_image_paths[idx][0]), applyPAR = True)
+            video = chunk.node.inferenceMode.value == "Video"
+            # Focals are in pixels of the full resolution image; the network sees them multiplied by scale
+            scale = RESOLUTION_SCALES[chunk.node.processingResolution.value]
+            net_focal = lambda f: None if f is None else f * scale
+            # Filled lazily by frames(): the video stream yields its predictions with a delay
+            frame_infos = []
 
-                    if chunk.node.automaticFocalEstimation.value:
-                        if chunk.node.focalEstimationMode.value == "Metadata" and chunk_image_paths[idx][1] > 0:
-                            f_px = chunk_image_paths[idx][1]
-                        else:
-                            f_px = None
+            def frames():
+                for image_path in chunk_image_paths:
+                    img, h_ori, w_ori, par, orientation = image.loadImage(str(image_path[0]), applyPAR=True)
+                    if video and frame_infos and img.shape != frame_infos[0][5]:
+                        raise ValueError(f"Video mode needs images of the same size: {image_path[0]} is {img.shape[:2]}, "
+                                         f"{frame_infos[0][0][0]} is {frame_infos[0][5][:2]}.")
+                    frame_infos.append((image_path, h_ori, w_ori, par, orientation, img.shape))
+                    if scale != 1.0:
+                        img = resize(img, round(img.shape[1] * scale), round(img.shape[0] * scale))
+                    yield transform((np.clip(img, 0.0, 1.0) * 255).astype(np.uint8))
 
-                    f_px_tt = torch.tensor(f_px) if f_px is not None else f_px
+            if video:
+                if chunk.node.overlap.value >= chunk.node.window.value:
+                    raise ValueError("Overlap must be lower than Window.")
+                # One focal for the whole sequence: from the first image, or estimated over the first window
+                sequence_f_px = input_focal(chunk_image_paths[0])
+                chunk.logger.info(f"Video mode: {len(chunk_image_paths)} frames, window {chunk.node.window.value}, overlap {chunk.node.overlap.value}.")
+                predictions = model.infer_video(frames(), window=chunk.node.window.value, overlap=chunk.node.overlap.value,
+                                                f_px=net_focal(sequence_f_px), mode="buffered")
+            else:
+                predictions = (model.infer(x, f_px=net_focal(input_focal(frame_infos[-1][0]))) for x in frames())
 
-                    img_clip = (np.clip(img, 0.0, 1.0) * 255).astype(np.uint8)
+            with torch.no_grad():
+                for idx, prediction in enumerate(predictions):
+                    image_path, h_ori, w_ori, pixelAspectRatio, orientation, full_shape = frame_infos[idx]
+                    f_px = sequence_f_px if video else input_focal(image_path)
 
-                    prediction = model.infer(transform(img_clip), f_px=f_px_tt)
-                    depth = prediction["depth"].float().cpu().numpy().squeeze()
-
-                    focallength_px = None
-
-                    if chunk.node.automaticFocalEstimation.value and \
-                        (chunk.node.focalEstimationMode.value == "Full Auto" or Path(chunk.node.inputImages.value).is_dir()):
-                        focallength_px = prediction["focallength_px"].detach().cpu().item()
+                    if f_px is None:
+                        focallength_px = float(prediction["focallength_px"]) / scale
                         fov_x_deg = 360 * np.arctan(w_ori / (2 * focallength_px)) / np.pi
                         metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DepthPro2:focalPix"] = str(focallength_px)
                         metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DepthPro2:fov"] = str(fov_x_deg)
                     else:
                         focallength_px = f_px
                         metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:Input:focalPix"] = str(focallength_px)
-                        if chunk_image_paths[idx][2] > 0:
-                            input_fov = chunk_image_paths[idx][2]
+                        if image_path[2] > 0:
+                            input_fov = image_path[2]
                         else:
                             input_fov = 360 * np.arctan(w_ori / (2 * focallength_px)) / np.pi
                         metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:Input:fov"] = str(input_fov)
 
-                    inverse_depth = 1 / depth
+                    if scale != 1.0:
+                        # Upscale the focal-normalized inverse depth (finite, resolution independent, 0 in the sky),
+                        # not the depth which is infinite in the sky
+                        full_h, full_w = full_shape[:2]
+                        # triangle (bilinear) filter: no ringing, so no negative inverse depth at the sky edges
+                        inv_full = resize(prediction["inverse_depth"].float().cpu().numpy()[:, :, np.newaxis], full_w, full_h, "triangle")[:, :, 0]
+                        with np.errstate(divide="ignore"):
+                            depth = focallength_px / (full_w * inv_full)
+                    else:
+                        depth = prediction["depth"].float().cpu().numpy().squeeze()
+
+                    with np.errstate(divide="ignore"):
+                        inverse_depth = 1 / depth
                     # Visualize inverse depth instead of depth, clipped to [0.1m;250m] range for better visualization.
                     max_invdepth_vizu = min(inverse_depth.max(), 1 / 0.1)
                     min_invdepth_vizu = max(1 / 250, inverse_depth.min())
@@ -236,7 +344,7 @@ class DepthPro2(desc.Node):
 
                     # Write outputs
                     outputDirPath = Path(chunk.node.output.value)
-                    image_stem = Path(chunk_image_paths[idx][0]).stem
+                    image_stem = Path(image_path[0]).stem
 
                     image_stem = str(image_stem)
 
@@ -258,8 +366,7 @@ class DepthPro2(desc.Node):
 
                     if chunk.node.outputDepth.value:
                         depth_to_write = depth[:, :, np.newaxis]
-                        optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("DWAA"))
-                        optWrite.exrCompressionLevel(45)
+                        optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("ZIP"))  # lossless: DWAA creates inf speckles in the sky (inf depth clamped to half max) and ~2% errors
                         image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata_deep_model,optWrite)
                     if chunk.node.outputDepth.value and chunk.node.saveVisuImages.value:
                         from matplotlib import pyplot as plt
