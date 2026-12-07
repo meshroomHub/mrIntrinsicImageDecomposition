@@ -365,9 +365,24 @@ class DepthPro2(desc.Node):
                     optWrite.toColorSpace(avimg.EImageColorSpace_NO_CONVERSION)
 
                     if chunk.node.outputDepth.value:
-                        depth_to_write = depth[:, :, np.newaxis]
+                        # z-depth to distance along the ray, as AliceVision depth maps (principal point at the image center)
+                        h, w = depth.shape
+                        x, y = np.meshgrid((np.arange(w) - w / 2) / focallength_px, (np.arange(h) - h / 2) / focallength_px)
+                        depth_to_write = (depth * np.sqrt(x * x + y * y + 1))[:, :, np.newaxis]
                         optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("ZIP"))  # lossless: DWAA creates inf speckles in the sky (inf depth clamped to half max) and ~2% errors
                         image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata_deep_model,optWrite)
+                        # writeImage only takes string metadata: add the typed pose attributes by rewriting the file
+                        file = oiio.ImageInput.open(depth_file_path)
+                        spec = file.spec()
+                        pixels = file.read_image()
+                        file.close()
+                        spec.attribute("AliceVision:downscale", 1)
+                        spec.attribute("AliceVision:CArr", oiio.TypeVector, image_path[3])
+                        spec.attribute("AliceVision:iCamArr", oiio.TypeMatrix33, image_path[4])
+                        updated = oiio.ImageOutput.create(depth_file_path)
+                        updated.open(depth_file_path, spec)
+                        updated.write_image(pixels)
+                        updated.close()
                     if chunk.node.outputDepth.value and chunk.node.saveVisuImages.value:
                         from matplotlib import pyplot as plt
                         cmap = plt.get_cmap("turbo")
@@ -401,7 +416,20 @@ def get_image_paths_list(input_path):
                     sensorWidth = scaleOffset.sensorWidth()
                     focal_x_pix = focalLength * float(scaleOffset.w()) / sensorWidth
                     fov_x_deg = 2 * 180 * np.arctan(sensorWidth / ( 2 * focalLength)) / np.pi
-                    image_paths.append((Path(v.getImage().getImagePath()), focal_x_pix, fov_x_deg))
+
+                    # Camera center and inverse camera matrix, used by the Meshroom 3D viewer to display the depth map
+                    scale = scaleOffset.getScale()
+                    pp = scaleOffset.getPrincipalPoint()
+                    K = np.array([[scale[0][0], 0, pp[0][0]], [0, scale[1][0], pp[1][0]], [0.0, 0.0, 1.0]])
+                    # Without pose (e.g. CameraInit output), identity pose: the depth map is shown in its own camera frame
+                    center, rotation = np.zeros(3), np.eye(3)
+                    if dataAV.existsPose(v):
+                        poseTransform = dataAV.getAbsolutePose(v.getPoseId()).getTransform()
+                        center, rotation = poseTransform.center(), poseTransform.rotation()
+                    CArr = tuple(float(c) for c in np.asarray(center).flatten())
+                    iCamArr = tuple(float(m) for m in (np.transpose(rotation) @ np.linalg.inv(K)).flatten())
+
+                    image_paths.append((Path(v.getImage().getImagePath()), focal_x_pix, fov_x_deg, CArr, iCamArr))
 
             image_paths.sort(key=lambda x: x[0])
     else:
