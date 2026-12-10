@@ -238,7 +238,23 @@ class DepthPro2(desc.Node):
             description="Focal used for the metric depth estimation in a JSON file.",
             value="{nodeCacheFolder}/focal_<FILESTEM>.json",
         ),
+        desc.File(
+            name="outputSfMData",
+            label="SfMData",
+            description="Input SfMData with the focal used for the depth estimation of each view.",
+            value="{nodeCacheFolder}/sfmData.sfm",
+        ),
     ]
+
+    def postprocess(self, node):
+        import json
+
+        # The chunks only write a focal JSON per image: gather them once every chunk is done
+        focals = {}
+        for image_path in get_image_paths_list(node.input.value):
+            with open(Path(node.output.value) / f"focal_{image_path[0].stem}.json") as f:
+                focals[image_path[5]] = json.load(f)["focal_px"]
+        save_sfm_with_focals(node.input.value, focals, node.outputSfMData.value)
 
     def get_image_paths(self, node):
         input_path = node.input.value
@@ -497,6 +513,42 @@ def save_point_cloud(data, image_path, iCam, distance, max_distance, max_depth_j
         # data is reused for the next frames: keep only the pose of the current view
         del data.getPoses()[view.getPoseId()]
     if not saved:
+        raise RuntimeError(f"Cannot save {output_path}.")
+
+
+def save_sfm_with_focals(input_path, focals, output_path):
+    """
+    Save the input SfMData with the focal used for each view.
+    focals: {view id: focal in pixels of the image width}. Views sharing an intrinsic but with different focals
+    (Image mode with estimated focals) get their own copy of the intrinsic.
+    """
+    from pyalicevision import sfmData, sfmDataIO, camera
+
+    data, source = sfmData.SfMData(), sfmData.SfMData()  # source: intrinsics as in the input, to copy and compare
+    if not sfmDataIO.load(data, input_path, sfmDataIO.ALL) or not sfmDataIO.load(source, input_path, sfmDataIO.INTRINSICS):
+        raise RuntimeError(f"Cannot load {input_path}.")
+    intrinsics = data.getIntrinsics()
+    next_id = max(intrinsics.keys()) + 1
+    new_ids = {}  # (input intrinsic id, focal) -> output intrinsic id
+    for view_id, focal in focals.items():
+        view = data.getView(view_id)
+        key = (view.getIntrinsicId(), focal)
+        if key not in new_ids:
+            intrinsic_id = key[0]
+            if any(k[0] == intrinsic_id for k in new_ids):
+                intrinsic_id, next_id = next_id, next_id + 1
+                intrinsics[intrinsic_id] = source.getIntrinsicSharedPtr(key[0]).clone()
+            intrinsic = camera.IntrinsicScaleOffset.cast(data.getIntrinsicSharedPtr(intrinsic_id))
+            focal_mm = focal * intrinsic.sensorWidth() / intrinsic.w()
+            # Same focal as the input (Metadata mode): keep the intrinsic as is, e.g. calibrated
+            input_focal_mm = camera.IntrinsicScaleOffset.cast(source.getIntrinsicSharedPtr(key[0])).getFocalLength()
+            if abs(input_focal_mm - focal_mm) > 1e-6 * focal_mm:
+                intrinsic.setFocalLength(focal_mm, intrinsic.getPixelAspectRatio())
+                intrinsic.setInitialFocalLength(focal_mm, intrinsic.getPixelAspectRatio())
+                intrinsic.setInitializationMode(camera.EInitMode_ESTIMATED)
+            new_ids[key] = intrinsic_id
+        view.setIntrinsicId(new_ids[key])
+    if not sfmDataIO.save(data, output_path, sfmDataIO.ALL):
         raise RuntimeError(f"Cannot save {output_path}.")
 
 
