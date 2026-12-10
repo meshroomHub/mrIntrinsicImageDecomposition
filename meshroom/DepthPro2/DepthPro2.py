@@ -348,20 +348,22 @@ class DepthPro2(desc.Node):
                 for idx, prediction in enumerate(predictions):
                     image_path, h_ori, w_ori, pixelAspectRatio, orientation, full_shape = frame_infos[idx]
                     f_px = sequence_f_px if video else input_focal(image_path)
+                    # Per image copy: the focal keys differ whether the focal is estimated or given
+                    metadata = dict(metadata_deep_model)
 
                     if f_px is None:
                         focallength_px = float(prediction["focallength_px"]) / scale
                         fov_x_deg = 360 * np.arctan(w_ori / (2 * focallength_px)) / np.pi
-                        metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DepthPro2:focalPix"] = str(focallength_px)
-                        metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DepthPro2:fov"] = str(fov_x_deg)
+                        metadata["Meshroom:mrImageIntrinsicsDecomposition:DepthPro2:focalPix"] = str(focallength_px)
+                        metadata["Meshroom:mrImageIntrinsicsDecomposition:DepthPro2:fov"] = str(fov_x_deg)
                     else:
                         focallength_px = f_px
-                        metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:Input:focalPix"] = str(focallength_px)
+                        metadata["Meshroom:mrImageIntrinsicsDecomposition:Input:focalPix"] = str(focallength_px)
                         if image_path[2] > 0:
                             input_fov = image_path[2]
                         else:
                             input_fov = 360 * np.arctan(w_ori / (2 * focallength_px)) / np.pi
-                        metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:Input:fov"] = str(input_fov)
+                        metadata["Meshroom:mrImageIntrinsicsDecomposition:Input:fov"] = str(input_fov)
 
                     if scale != 1.0:
                         # Upscale the focal-normalized inverse depth (finite, resolution independent, 0 in the sky),
@@ -409,7 +411,7 @@ class DepthPro2(desc.Node):
                         x, y = np.meshgrid((np.arange(w) - w / 2) / focallength_px, (np.arange(h) - h / 2) / focallength_px)
                         depth_to_write = (depth * np.sqrt(x * x + y * y + 1))[:, :, np.newaxis]
                         optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("ZIP"))  # lossless: DWAA creates inf speckles in the sky (inf depth clamped to half max) and ~2% errors
-                        image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata_deep_model,optWrite)
+                        image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
                         # writeImage only takes string metadata: add the typed pose attributes by rewriting the file
                         file = oiio.ImageInput.open(depth_file_path)
                         spec = file.spec()
@@ -433,7 +435,7 @@ class DepthPro2(desc.Node):
                         from matplotlib import pyplot as plt
                         cmap = plt.get_cmap("turbo")
                         colored_depth = cmap(inverse_depth_normalized)[..., :3]
-                        image.writeImage(vis_file_path, colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata_deep_model)
+                        image.writeImage(vis_file_path, colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
 
             chunk.logger.info("DepthPro2 end")
         finally:
