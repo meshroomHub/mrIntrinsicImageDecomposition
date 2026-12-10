@@ -280,8 +280,17 @@ class DepthPro2(desc.Node):
             model_name = MODEL_PRESETS[chunk.node.modelSize.value]
             chunk.logger.info(f"Loading DepthPro2 model {model_name}...")
 
-            # The FOV estimator is only needed when the focal is estimated by the network
-            need_fov = chunk.node.automaticFocalEstimation.value
+            def input_focal(image_path):
+                """Focal in pixels given to the network, None to let it estimate the focal."""
+                if not chunk.node.automaticFocalEstimation.value:
+                    return chunk.node.focalpix.value
+                if chunk.node.focalEstimationMode.value == "Metadata" and image_path[1] > 0:
+                    return image_path[1]
+                return None
+
+            video = chunk.node.inferenceMode.value == "Video"
+            # The FOV estimator is only needed when the focal is estimated by the network (in Video mode, from the first image)
+            need_fov = any(input_focal(p) is None for p in (chunk_image_paths[:1] if video else chunk_image_paths))
             models_path = os.environ["DEPTHPRO2_MODELS_PATH"]
             local = lambda uri: os.path.join(models_path, os.path.basename(uri))
             preset = PRESETS[model_name]
@@ -297,19 +306,10 @@ class DepthPro2(desc.Node):
                 precision = torch.float16
             model, transform = create_model_and_transforms(config=config, device=device, precision=precision)
 
-            def input_focal(image_path):
-                """Focal in pixels given to the network, None to let it estimate the focal."""
-                if not chunk.node.automaticFocalEstimation.value:
-                    return chunk.node.focalpix.value
-                if chunk.node.focalEstimationMode.value == "Metadata" and image_path[1] > 0:
-                    return image_path[1]
-                return None
-
             metadata_deep_model = {}
             metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DeepModelName"] = model_name
             metadata_deep_model["Meshroom:mrImageIntrinsicsDecomposition:DeepModelVersion"] = "2026.11.30"
 
-            video = chunk.node.inferenceMode.value == "Video"
             # Focals are in pixels of the full resolution image; the network sees them multiplied by scale
             scale = RESOLUTION_SCALES[chunk.node.processingResolution.value]
             net_focal = lambda f: None if f is None else f * scale
