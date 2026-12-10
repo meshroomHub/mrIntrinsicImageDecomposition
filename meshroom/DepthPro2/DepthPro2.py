@@ -1,10 +1,13 @@
 __version__ = "1.0"
 
+import logging
+from pathlib import Path
+
 from meshroom.core import desc
 from meshroom.core.utils import VERBOSE_LEVEL
 from pyalicevision import parallelization as avpar
 
-from pathlib import Path
+logger = logging.getLogger("DepthPro2")
 
 class DepthPro2BlockSize(desc.Parallelization):
     def getSizes(self, node):
@@ -264,9 +267,9 @@ class DepthPro2(desc.Node):
             return buf.get_pixels(format=oiio.FLOAT)
 
         try:
-            chunk.logManager.start(chunk.node.verboseLevel.value)
+            logger.setLevel(chunk.node.verboseLevel.value.upper())
             if not chunk.node.input.value:
-                chunk.logger.warning("No input SfMData given.")
+                logger.warning("No input SfMData given.")
 
             self.get_image_paths(chunk.node)
             chunk_image_paths = self.image_paths[chunk.range.start:chunk.range.end]
@@ -274,11 +277,11 @@ class DepthPro2(desc.Node):
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
             # computation
-            chunk.logger.info(f"Starting computation on chunk {chunk.range.iteration + 1}/{chunk.range.fullSize // chunk.range.blockSize + int(chunk.range.fullSize != chunk.range.blockSize)}...")
+            logger.info(f"Starting computation on chunk {chunk.range.iteration + 1}/{chunk.range.fullSize // chunk.range.blockSize + int(chunk.range.fullSize != chunk.range.blockSize)}...")
 
             # Initialize models
             model_name = MODEL_PRESETS[chunk.node.modelSize.value]
-            chunk.logger.info(f"Loading DepthPro2 model {model_name}...")
+            logger.info(f"Loading DepthPro2 model {model_name}...")
 
             def input_focal(image_path):
                 """Focal in pixels given to the network, None to let it estimate the focal."""
@@ -302,7 +305,7 @@ class DepthPro2(desc.Node):
             precision = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[chunk.node.precision.value]
             # Without native bf16 (e.g. Turing), attention falls back to a kernel needing >20GB at 4K
             if precision == torch.bfloat16 and device.type == "cuda" and not torch.cuda.is_bf16_supported(including_emulation=False):
-                chunk.logger.warning("GPU has no native bf16 support, using fp16 instead.")
+                logger.warning("GPU has no native bf16 support, using fp16 instead.")
                 precision = torch.float16
             model, transform = create_model_and_transforms(config=config, device=device, precision=precision)
 
@@ -338,7 +341,7 @@ class DepthPro2(desc.Node):
                     raise ValueError("Overlap must be lower than Window.")
                 # One focal for the whole sequence: from the first image, or estimated over the first window
                 sequence_f_px = input_focal(chunk_image_paths[0])
-                chunk.logger.info(f"Video mode: {len(chunk_image_paths)} frames, window {chunk.node.window.value}, overlap {chunk.node.overlap.value}.")
+                logger.info(f"Video mode: {len(chunk_image_paths)} frames, window {chunk.node.window.value}, overlap {chunk.node.overlap.value}.")
                 predictions = model.infer_video(frames(), window=chunk.node.window.value, overlap=chunk.node.overlap.value,
                                                 f_px=net_focal(sequence_f_px), mode="buffered")
             else:
@@ -437,9 +440,9 @@ class DepthPro2(desc.Node):
                         colored_depth = cmap(inverse_depth_normalized)[..., :3]
                         image.writeImage(vis_file_path, colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
 
-            chunk.logger.info("DepthPro2 end")
+            logger.info("DepthPro2 end")
         finally:
-            chunk.logManager.end()
+            torch.cuda.empty_cache()
 
 
 POINT_CLOUD_STEP = 4  # 1 pixel out of 4 in each direction: ~600k points for a 4K image
