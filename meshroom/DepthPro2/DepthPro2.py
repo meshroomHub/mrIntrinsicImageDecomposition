@@ -416,14 +416,18 @@ class DepthPro2(desc.Node):
                         pixels = file.read_image()
                         file.close()
                         spec.attribute("AliceVision:downscale", 1)
+                        # Back-project with the focal used for the z-depth to ray conversion above, not the SfMData one
+                        ph, pw = pixels.shape[:2]
+                        K = np.array([[focallength_px, 0, pw / 2], [0, focallength_px, ph / 2], [0, 0, 1]])
+                        iCam = np.reshape(image_path[4], (3, 3)) @ np.linalg.inv(K)
                         spec.attribute("AliceVision:CArr", oiio.TypeVector, image_path[3])
-                        spec.attribute("AliceVision:iCamArr", oiio.TypeMatrix33, image_path[4])
+                        spec.attribute("AliceVision:iCamArr", oiio.TypeMatrix33, tuple(float(m) for m in iCam.flatten()))
                         updated = oiio.ImageOutput.create(depth_file_path)
                         updated.open(depth_file_path, spec)
                         updated.write_image(pixels)
                         updated.close()
                         if point_cloud:
-                            save_point_cloud(point_cloud_data, image_path, pixels, chunk.node.pointCloudMaxDistance.value,
+                            save_point_cloud(point_cloud_data, image_path, iCam, pixels, chunk.node.pointCloudMaxDistance.value,
                                              chunk.node.pointCloudMaxDepthJump.value, str(outputDirPath / ("pointCloud_" + image_stem + ".abc")))
                     if chunk.node.outputDepth.value and chunk.node.saveVisuImages.value:
                         from matplotlib import pyplot as plt
@@ -439,9 +443,10 @@ class DepthPro2(desc.Node):
 POINT_CLOUD_STEP = 4  # 1 pixel out of 4 in each direction: ~600k points for a 4K image
 
 
-def save_point_cloud(data, image_path, distance, max_distance, max_depth_jump, output_path):
+def save_point_cloud(data, image_path, iCam, distance, max_distance, max_depth_jump, output_path):
     """
     Save the depth map as the colored landmarks of data in an .abc file.
+    iCam: (3, 3) inverse camera matrix (rotation^T * K^-1) used to back-project the depth map.
     distance: (H, W, 1) distance along the ray, as read from the depth EXR (raw image frame, no orientation, no PAR).
     """
     from pyalicevision import sfmData, sfmDataIO, geometry
@@ -461,7 +466,7 @@ def save_point_cloud(data, image_path, distance, max_distance, max_depth_jump, o
     xs, ys, d = xs[valid], ys[valid], d[valid]
 
     # Same back-projection as the 3D viewer for depth maps: C + normalize(iCam * p) * distance
-    rays = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64) @ np.reshape(image_path[4], (3, 3)).T
+    rays = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64) @ np.asarray(iCam).T
     points = np.asarray(image_path[3]) + rays / np.linalg.norm(rays, axis=1, keepdims=True) * d[:, np.newaxis]
 
     img = image.loadImage(str(image_path[0]), applyOrientation=False)[0]  # sRGB in [0, 1], raw frame as the EXR
@@ -513,19 +518,17 @@ def get_image_paths_list(input_path):
                     focal_x_pix = focalLength * float(scaleOffset.w()) / sensorWidth
                     fov_x_deg = 2 * 180 * np.arctan(sensorWidth / ( 2 * focalLength)) / np.pi
 
-                    # Camera center and inverse camera matrix, used by the Meshroom 3D viewer to display the depth map
-                    scale = scaleOffset.getScale()
-                    pp = scaleOffset.getPrincipalPoint()
-                    K = np.array([[scale[0][0], 0, pp[0][0]], [0, scale[1][0], pp[1][0]], [0.0, 0.0, 1.0]])
+                    # Camera center and rotation^T, used by the Meshroom 3D viewer to display the depth map
+                    # (the inverse camera matrix is built with the focal used by DepthPro2, not the intrinsic one)
                     # Without pose (e.g. CameraInit output), identity pose: the depth map is shown in its own camera frame
                     center, rotation = np.zeros(3), np.eye(3)
                     if dataAV.existsPose(v):
                         poseTransform = dataAV.getAbsolutePose(v.getPoseId()).getTransform()
                         center, rotation = poseTransform.center(), poseTransform.rotation()
                     CArr = tuple(float(c) for c in np.asarray(center).flatten())
-                    iCamArr = tuple(float(m) for m in (np.transpose(rotation) @ np.linalg.inv(K)).flatten())
+                    RtArr = tuple(float(m) for m in np.transpose(rotation).flatten())
 
-                    image_paths.append((Path(v.getImage().getImagePath()), focal_x_pix, fov_x_deg, CArr, iCamArr, v.getViewId()))
+                    image_paths.append((Path(v.getImage().getImagePath()), focal_x_pix, fov_x_deg, CArr, RtArr, v.getViewId()))
 
             image_paths.sort(key=lambda x: x[0])
     else:
