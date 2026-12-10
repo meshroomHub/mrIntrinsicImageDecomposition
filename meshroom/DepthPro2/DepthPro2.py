@@ -55,14 +55,14 @@ class DepthPro2(desc.Node):
 
     gpu = gpu_level
 
-    size = avpar.DynamicViewsSize("inputImages")
+    size = avpar.DynamicViewsSize("input")
     parallelization = DepthPro2BlockSize()
 
     inputs = [
         desc.File(
-            name="inputImages",
-            label="Input Images",
-            description="Filepath of SfMData (.sfm or .abc) containing the filepaths of images to be processed.",
+            name="input",
+            label="SfMData",
+            description="Input SfMData (.sfm or .abc) whose images are processed.",
             value="",
         ),
         desc.ChoiceParam(
@@ -134,7 +134,7 @@ class DepthPro2(desc.Node):
             values=["Full Auto", "Metadata"],
             value="Full Auto",
             exclusive=True,
-            enabled=lambda node: node.automaticFocalEstimation.value and not Path(node.inputImages.value).is_dir(),
+            enabled=lambda node: node.automaticFocalEstimation.value,
         ),
         desc.FloatParam(
             name="focalpix",
@@ -238,7 +238,7 @@ class DepthPro2(desc.Node):
     ]
 
     def get_image_paths(self, node):
-        input_path = node.inputImages.value
+        input_path = node.input.value
         image_paths = get_image_paths_list(input_path)
         if len(image_paths) == 0:
             raise FileNotFoundError(f"No image files found in {input_path}.")
@@ -265,8 +265,8 @@ class DepthPro2(desc.Node):
 
         try:
             chunk.logManager.start(chunk.node.verboseLevel.value)
-            if not chunk.node.inputImages.value:
-                chunk.logger.warning("No input folder given.")
+            if not chunk.node.input.value:
+                chunk.logger.warning("No input SfMData given.")
 
             self.get_image_paths(chunk.node)
             chunk_image_paths = self.image_paths[chunk.range.start:chunk.range.end]
@@ -317,8 +317,8 @@ class DepthPro2(desc.Node):
             if point_cloud:
                 from pyalicevision import sfmData, sfmDataIO
                 point_cloud_data = sfmData.SfMData()
-                if not sfmDataIO.load(point_cloud_data, chunk.node.inputImages.value, sfmDataIO.VIEWS | sfmDataIO.INTRINSICS | sfmDataIO.EXTRINSICS):
-                    raise RuntimeError(f"Cannot load {chunk.node.inputImages.value}.")
+                if not sfmDataIO.load(point_cloud_data, chunk.node.input.value, sfmDataIO.VIEWS | sfmDataIO.INTRINSICS | sfmDataIO.EXTRINSICS):
+                    raise RuntimeError(f"Cannot load {chunk.node.input.value}.")
             # Filled lazily by frames(): the video stream yields its predictions with a delay
             frame_infos = []
 
