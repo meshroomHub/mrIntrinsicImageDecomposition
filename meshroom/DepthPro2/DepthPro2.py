@@ -24,6 +24,7 @@ class DepthPro2BlockSize(desc.Parallelization):
 
 MODEL_PRESETS = {"small": "depthpro2-s", "big": "depthpro2-b", "large": "depthpro2-l", "high": "depthpro2-h"}
 RESOLUTION_SCALES = {"Full": 1.0, "Half": 0.5, "Quarter": 0.25}
+SFMDATA_EXTENSIONS = (".sfm", ".json", ".abc", ".usd", ".usda", ".usdc")  # as segmentationRDS in mrSegmentation
 
 # Largest window (Image mode counts as 1) fitting in a NORMAL (8GB) and an INTENSIVE (16GB) GPU, for 4K images,
 # per (processingResolution, modelSize). From peak memory measured for fp16 and fp32 (precision has little effect).
@@ -65,7 +66,7 @@ class DepthPro2(desc.Node):
         desc.File(
             name="input",
             label="SfMData",
-            description="Input SfMData (.sfm or .abc) whose images are processed.",
+            description="Input SfMData (.sfm, .abc, .usd/.usda/.usdc, .json) whose images are processed.",
             value="",
         ),
         desc.ChoiceParam(
@@ -561,7 +562,7 @@ def get_image_paths_list(input_path):
 
     image_paths = []
 
-    if Path(input_path).suffix.lower() in [".sfm", ".abc"]:
+    if Path(input_path).suffix.lower() in SFMDATA_EXTENSIONS:
         if Path(input_path).exists():
             dataAV = sfmData.SfMData()
             if sfmDataIO.load(dataAV, input_path, sfmDataIO.ALL):
@@ -589,6 +590,6 @@ def get_image_paths_list(input_path):
 
             image_paths.sort(key=lambda x: x[0])
     else:
-        raise ValueError(f"Input path '{input_path}' is not a valid SfMData file.")
+        raise ValueError(f"Input path '{input_path}' is not a valid SfMData file ({', '.join(SFMDATA_EXTENSIONS)}).")
     return image_paths
 
