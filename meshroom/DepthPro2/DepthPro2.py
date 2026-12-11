@@ -155,6 +155,14 @@ class DepthPro2(desc.Node):
             value=True,
         ),
         desc.BoolParam(
+            name="outputZDepth",
+            label="Output Z Depth Map",
+            description="Also save the depth along the camera Z axis (the depth map is the distance along the ray, as AliceVision). "
+                        "Use it in tools expecting a Z depth, e.g. Nuke DepthToPoints.",
+            value=False,
+            enabled=lambda node: node.outputDepth.value,
+        ),
+        desc.BoolParam(
             name="saveVisuImages",
             label="Save images for visualization",
             description="Save additional PNG images for depth map.",
@@ -217,6 +225,14 @@ class DepthPro2(desc.Node):
             semantic="image",
             value="{nodeCacheFolder}/depth_<FILESTEM>.exr",
             enabled=lambda node: node.outputDepth.value,
+        ),
+        desc.File(
+            name="depthMapZ",
+            label="Z Depth Map",
+            description="Output depth map along the camera Z axis.",
+            semantic="image",
+            value="{nodeCacheFolder}/depthZ_<FILESTEM>.exr",
+            enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
         ),
         desc.File(
             name="depthMapColor",
@@ -432,6 +448,9 @@ class DepthPro2(desc.Node):
                         depth_to_write = (depth * np.sqrt(x * x + y * y + 1))[:, :, np.newaxis]
                         optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("ZIP"))  # lossless: DWAA creates inf speckles in the sky (inf depth clamped to half max) and ~2% errors
                         image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
+                        if chunk.node.outputZDepth.value:
+                            image.writeImage(str(outputDirPath / ("depthZ_" + image_stem + ".exr")), depth[:, :, np.newaxis],
+                                             h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
                         # writeImage only takes string metadata: add the typed pose attributes by rewriting the file
                         file = oiio.ImageInput.open(depth_file_path)
                         spec = file.spec()
