@@ -7,9 +7,9 @@ from meshroom.core import desc
 from meshroom.core.utils import VERBOSE_LEVEL
 from pyalicevision import parallelization as avpar
 
-logger = logging.getLogger("DepthPro2")
+logger = logging.getLogger("VideoDepth")
 
-class DepthPro2BlockSize(desc.Parallelization):
+class VideoDepthBlockSize(desc.Parallelization):
     def getSizes(self, node):
         import math
 
@@ -51,7 +51,7 @@ def gpu_level(node):
     return desc.Level.EXTREME
 
 
-class DepthPro2(desc.Node):
+class VideoDepth(desc.Node):
     """
     This node computes metric depth, from a monocular image using the DepthPro2 deep model from Apple.
     """
@@ -60,7 +60,7 @@ class DepthPro2(desc.Node):
     gpu = gpu_level
 
     size = avpar.DynamicViewsSize("input")
-    parallelization = DepthPro2BlockSize()
+    parallelization = VideoDepthBlockSize()
 
     inputs = [
         desc.File(
@@ -467,7 +467,7 @@ class DepthPro2(desc.Node):
                         colored_depth = cmap(inverse_depth_normalized)[..., :3]
                         image.writeImage(output_file(chunk.node.depthMapColor, image_stem), colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
 
-            logger.info("DepthPro2 end")
+            logger.info("VideoDepth end")
         finally:
             torch.cuda.empty_cache()
 
