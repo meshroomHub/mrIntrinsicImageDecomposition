@@ -215,7 +215,7 @@ class DepthPro2(desc.Node):
         desc.File(
             name="output",
             label="Output Folder",
-            description="Output folder containing the normal maps saved as EXR images.",
+            description="Output folder, with a subfolder per output (depth, depthZ, visu, pointCloud, focal).",
             value="{nodeCacheFolder}",
         ),
         desc.File(
@@ -223,7 +223,7 @@ class DepthPro2(desc.Node):
             label="Depth Map",
             description="Output depth map.",
             semantic="image",
-            value="{nodeCacheFolder}/depth_<FILESTEM>.exr",
+            value="{nodeCacheFolder}/depth/depth_<FILESTEM>.exr",
             enabled=lambda node: node.outputDepth.value,
         ),
         desc.File(
@@ -231,7 +231,7 @@ class DepthPro2(desc.Node):
             label="Z Depth Map",
             description="Output depth map along the camera Z axis.",
             semantic="image",
-            value="{nodeCacheFolder}/depthZ_<FILESTEM>.exr",
+            value="{nodeCacheFolder}/depthZ/depthZ_<FILESTEM>.exr",
             enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
         ),
         desc.File(
@@ -239,21 +239,21 @@ class DepthPro2(desc.Node):
             label="Colored Depth Map",
             description="Output colored depth map.",
             semantic="image",
-            value="{nodeCacheFolder}/depth_vis_<FILESTEM>.png",
+            value="{nodeCacheFolder}/visu/depth_vis_<FILESTEM>.png",
             enabled=lambda node: node.outputDepth.value and node.saveVisuImages.value,
         ),
         desc.File(
             name="pointCloud",
             label="Point Cloud",
             description="Output colored point cloud.",
-            value="{nodeCacheFolder}/pointCloud_<FILESTEM>.abc",
+            value="{nodeCacheFolder}/pointCloud/pointCloud_<FILESTEM>.abc",
             enabled=lambda node: node.outputDepth.value and node.outputPointCloud.value,
         ),
         desc.File(
             name="Focal",
             label="Estimated Focal In Pixels",
             description="Focal used for the metric depth estimation in a JSON file.",
-            value="{nodeCacheFolder}/focal_<FILESTEM>.json",
+            value="{nodeCacheFolder}/focal/focal_<FILESTEM>.json",
         ),
         desc.File(
             name="outputSfMData",
@@ -269,7 +269,7 @@ class DepthPro2(desc.Node):
         # The chunks only write a focal JSON per image: gather them once every chunk is done
         focals = {}
         for image_path in get_image_paths_list(node.input.value):
-            with open(Path(node.output.value) / f"focal_{image_path[0].stem}.json") as f:
+            with open(output_file(node.Focal, image_path[0].stem)) as f:
                 focals[image_path[5]] = json.load(f)["focal_px"]
         save_sfm_with_focals(node.input.value, focals, node.outputSfMData.value)
 
@@ -420,23 +420,13 @@ class DepthPro2(desc.Node):
                     inverse_depth_normalized = (inverse_depth - min_invdepth_vizu) / (max_invdepth_vizu - min_invdepth_vizu)
 
                     # Write outputs
-                    outputDirPath = Path(chunk.node.output.value)
                     image_stem = Path(image_path[0]).stem
 
-                    image_stem = str(image_stem)
-
                     if focallength_px is not None:
-                        focal_file_name = "focal_" + image_stem + ".json"
-                        focal_file_path = str(outputDirPath / focal_file_name)
-                        with open(focal_file_path, "w") as f:
+                        with open(output_file(chunk.node.Focal, image_stem), "w") as f:
                             json.dump({
                                 "focal_px": float(focallength_px),
                             }, f)
-
-                    vis_file_name = "depth_vis_" + image_stem + ".png"
-                    vis_file_path = str(outputDirPath / vis_file_name)
-                    depth_file_name = "depth_" + image_stem + ".exr"
-                    depth_file_path = str(outputDirPath / depth_file_name)
 
                     optWrite = avimg.ImageWriteOptions()
                     optWrite.toColorSpace(avimg.EImageColorSpace_NO_CONVERSION)
@@ -447,9 +437,10 @@ class DepthPro2(desc.Node):
                         x, y = np.meshgrid((np.arange(w) - w / 2) / focallength_px, (np.arange(h) - h / 2) / focallength_px)
                         depth_to_write = (depth * np.sqrt(x * x + y * y + 1))[:, :, np.newaxis]
                         optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("ZIP"))  # lossless: DWAA creates inf speckles in the sky (inf depth clamped to half max) and ~2% errors
+                        depth_file_path = output_file(chunk.node.depthMap, image_stem)
                         image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
                         if chunk.node.outputZDepth.value:
-                            image.writeImage(str(outputDirPath / ("depthZ_" + image_stem + ".exr")), depth[:, :, np.newaxis],
+                            image.writeImage(output_file(chunk.node.depthMapZ, image_stem), depth[:, :, np.newaxis],
                                              h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
                         # writeImage only takes string metadata: add the typed pose attributes by rewriting the file
                         file = oiio.ImageInput.open(depth_file_path)
@@ -469,12 +460,12 @@ class DepthPro2(desc.Node):
                         updated.close()
                         if point_cloud:
                             save_point_cloud(point_cloud_data, image_path, iCam, pixels, chunk.node.pointCloudMaxDistance.value,
-                                             chunk.node.pointCloudMaxDepthJump.value, str(outputDirPath / ("pointCloud_" + image_stem + ".abc")))
+                                             chunk.node.pointCloudMaxDepthJump.value, output_file(chunk.node.pointCloud, image_stem))
                     if chunk.node.outputDepth.value and chunk.node.saveVisuImages.value:
                         from matplotlib import pyplot as plt
                         cmap = plt.get_cmap("turbo")
                         colored_depth = cmap(inverse_depth_normalized)[..., :3]
-                        image.writeImage(vis_file_path, colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
+                        image.writeImage(output_file(chunk.node.depthMapColor, image_stem), colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
 
             logger.info("DepthPro2 end")
         finally:
@@ -482,6 +473,13 @@ class DepthPro2(desc.Node):
 
 
 POINT_CLOUD_STEP = 4  # 1 pixel out of 4 in each direction: ~600k points for a 4K image
+
+
+def output_file(attribute, stem):
+    """Path of the output attribute for an image, its folder created."""
+    path = Path(attribute.value.replace("<FILESTEM>", stem))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return str(path)
 
 
 def save_point_cloud(data, image_path, iCam, distance, max_distance, max_depth_jump, output_path):
