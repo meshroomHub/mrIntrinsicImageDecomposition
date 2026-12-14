@@ -472,9 +472,6 @@ class VideoDepth(desc.Node):
             torch.cuda.empty_cache()
 
 
-POINT_CLOUD_STEP = 4  # 1 pixel out of 4 in each direction: ~600k points for a 4K image
-
-
 def output_file(attribute, stem):
     """Path of the output attribute for an image, its folder created."""
     path = Path(attribute.value.replace("<FILESTEM>", stem))
@@ -488,50 +485,22 @@ def save_point_cloud(data, image_path, iCam, distance, max_distance, max_depth_j
     iCam: (3, 3) inverse camera matrix (rotation^T * K^-1) used to back-project the depth map.
     distance: (H, W, 1) distance along the ray, as read from the depth EXR (raw image frame, no orientation, no PAR).
     """
-    from pyalicevision import sfmData, sfmDataIO, geometry
-    from img_proc import image
+    from pyalicevision import sfmData, geometry
+    from img_proc.point_cloud import point_cloud, save_landmarks
     import numpy as np
 
-    h, w = distance.shape[:2]
-    ys, xs = np.mgrid[0:h:POINT_CLOUD_STEP, 0:w:POINT_CLOUD_STEP]
-    d = distance[::POINT_CLOUD_STEP, ::POINT_CLOUD_STEP, 0].astype(np.float64)
-    # Flying pixels at depth edges: largest relative jump to the 4 neighboring points (the sky jumps to inf or to the half max)
-    pad = np.pad(d, 1, mode="edge")
-    neighbors = np.stack([pad[:-2, 1:-1], pad[2:, 1:-1], pad[1:-1, :-2], pad[1:-1, 2:]])
-    with np.errstate(invalid="ignore", divide="ignore"):
-        jump = np.max(np.abs(neighbors - d) / d, axis=0)
-    # max_distance also removes the infinite sky, clamped to the half max by the storage
-    valid = np.isfinite(d) & (d > 0) & (d <= max_distance) & (jump <= max_depth_jump)
-    xs, ys, d = xs[valid], ys[valid], d[valid]
-
-    # Same back-projection as the 3D viewer for depth maps: C + normalize(iCam * p) * distance
-    rays = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64) @ np.asarray(iCam).T
-    points = np.asarray(image_path[3]) + rays / np.linalg.norm(rays, axis=1, keepdims=True) * d[:, np.newaxis]
-
-    img = image.loadImage(str(image_path[0]), applyOrientation=False)[0]  # sRGB in [0, 1], raw frame as the EXR
-    if img.shape[:2] != (h, w):
-        raise ValueError(f"Point cloud: {image_path[0]} is {img.shape[:2]}, its depth map is {(h, w)}.")
-    colors = img[ys, xs].astype(np.float64) * 255.0
-
-    landmarks = data.getLandmarks()
-    landmarks.clear()
-    for i in range(len(d)):
-        landmark = sfmData.Landmark()
-        landmark.setX(points[i])
-        landmark.setRgbVec3(colors[i])
-        landmarks[i] = landmark
-
+    points, colors = point_cloud(image_path[0], image_path[3], iCam, distance, max_distance, max_depth_jump)
     view = data.getView(image_path[5])
     add_pose = not data.existsPose(view)
     if add_pose:
         # Identity pose, as used for the depth map metadata
         data.setAbsolutePose(view.getPoseId(), sfmData.CameraPose(geometry.Pose3(np.eye(3), np.zeros(3))))
-    saved = sfmDataIO.save(data, output_path, sfmDataIO.ALL)
-    if add_pose:
-        # data is reused for the next frames: keep only the pose of the current view
-        del data.getPoses()[view.getPoseId()]
-    if not saved:
-        raise RuntimeError(f"Cannot save {output_path}.")
+    try:
+        save_landmarks(data, points, colors, output_path)
+    finally:
+        if add_pose:
+            # data is reused for the next frames: keep only the pose of the current view
+            del data.getPoses()[view.getPoseId()]
 
 
 def save_sfm_with_focals(input_path, focals, output_path):
