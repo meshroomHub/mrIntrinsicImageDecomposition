@@ -14,8 +14,8 @@ class VideoDepthBlockSize(desc.Parallelization):
         import math
 
         size = node.size
-        # Video mode needs the whole sequence in one chunk for temporal consistency
-        if node.attribute("blockSize").value and node.attribute("inferenceMode").value == "Image":
+        # Video mode chunks also process the frames of the windows overlapping their range, see processChunk
+        if node.attribute("blockSize").value:
             nbBlocks = int(math.ceil(float(size) / float(node.attribute("blockSize").value)))
             return node.attribute("blockSize").value, size, nbBlocks
         else:
@@ -200,9 +200,10 @@ class VideoDepth(desc.Node):
             name="blockSize",
             label="Block Size",
             value=50,
-            description="Sets the number of images to process in one chunk. If set to 0, all images are processed at once.",
+            description="Sets the number of images to process in one chunk. If set to 0, all images are processed at once.\n"
+                        "Video mode: the result does not depend on it, but each chunk also processes up to Window - 1 frames "
+                        "before and after its images and loads the model: use large blocks (e.g. 10 x Window).",
             range=(0, 1000, 1),
-            enabled=lambda node: node.inferenceMode.value == "Image",
         ),
         desc.ChoiceParam(
             name="verboseLevel",
@@ -290,6 +291,7 @@ class VideoDepth(desc.Node):
 
         import torch
         from img_proc import image
+        import itertools
         import json
         import os
         import numpy as np
@@ -308,6 +310,19 @@ class VideoDepth(desc.Node):
 
             self.get_image_paths(chunk.node)
             chunk_image_paths = self.image_paths[chunk.range.start:chunk.range.end]
+            video = chunk.node.inferenceMode.value == "Video"
+            window, overlap = chunk.node.window.value, chunk.node.overlap.value
+            if video and overlap >= window:
+                raise ValueError("Overlap must be lower than Window.")
+            # Video mode: the windows start every stride frames from the first frame of the sequence, and a frame is the
+            # cross-fade of the windows holding it only. The chunk starts at the first window holding its first frame
+            # (identical result to a single chunk), and stops once its last frame is out.
+            stride = window - overlap
+            context_start = max(0, -(-(chunk.range.start - window + 1) // stride) * stride) if video else chunk.range.start
+            nb_frames = len(self.image_paths)
+            if video and chunk.range.end > nb_frames - window:
+                # The last window is pulled back over the last Window frames: start early enough to hold them
+                context_start = min(context_start, max(0, nb_frames - window) // stride * stride)
 
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -326,9 +341,8 @@ class VideoDepth(desc.Node):
                     return image_path[1]
                 return None
 
-            video = chunk.node.inferenceMode.value == "Video"
             # The FOV estimator is only needed when the focal is estimated by the network (in Video mode, from the first image)
-            need_fov = any(input_focal(p) is None for p in (chunk_image_paths[:1] if video else chunk_image_paths))
+            need_fov = any(input_focal(p) is None for p in (self.image_paths[:1] if video else chunk_image_paths))
             models_path = os.environ["DEPTHPRO2_MODELS_PATH"]
             local = lambda uri: os.path.join(models_path, os.path.basename(uri))
             preset = PRESETS[model_name]
@@ -360,8 +374,8 @@ class VideoDepth(desc.Node):
             # Filled lazily by frames(): the video stream yields its predictions with a delay
             frame_infos = []
 
-            def frames():
-                for image_path in chunk_image_paths:
+            def frames(image_paths, frame_infos):
+                for image_path in image_paths:
                     img, h_ori, w_ori, par, orientation = image.loadImage(str(image_path[0]), applyPAR=True)
                     if video and frame_infos and img.shape != frame_infos[0][5]:
                         raise ValueError(f"Video mode needs images of the same size: {image_path[0]} is {img.shape[:2]}, "
@@ -372,18 +386,26 @@ class VideoDepth(desc.Node):
                     yield transform((np.clip(img, 0.0, 1.0) * 255).astype(np.uint8))
 
             if video:
-                if chunk.node.overlap.value >= chunk.node.window.value:
-                    raise ValueError("Overlap must be lower than Window.")
-                # One focal for the whole sequence: from the first image, or estimated over the first window
-                sequence_f_px = input_focal(chunk_image_paths[0])
-                logger.info(f"Video mode: {len(chunk_image_paths)} frames, window {chunk.node.window.value}, overlap {chunk.node.overlap.value}.")
-                predictions = model.infer_video(frames(), window=chunk.node.window.value, overlap=chunk.node.overlap.value,
-                                                f_px=net_focal(sequence_f_px), mode="buffered")
+                # One focal for the whole sequence: from the first image, or estimated over the first window of the sequence
+                # (as infer_video does, but the same for every chunk)
+                sequence_f_px = input_focal(self.image_paths[0])
+                sequence_net_f_px = net_focal(sequence_f_px)
+                if sequence_net_f_px is None:
+                    with torch.no_grad():
+                        sequence_net_f_px = model.fov.focal_length_px(torch.stack(list(frames(self.image_paths[:window], []))))
+                logger.info(f"Video mode: {len(chunk_image_paths)} frames (from frame {context_start} for the overlapping windows), "
+                            f"window {window}, overlap {overlap}.")
+                predictions = model.infer_video(frames(self.image_paths[context_start:], frame_infos), window=window, overlap=overlap,
+                                                f_px=sequence_net_f_px, mode="buffered")
             else:
-                predictions = (model.infer(x, f_px=net_focal(input_focal(frame_infos[-1][0]))) for x in frames())
+                predictions = (model.infer(x, f_px=net_focal(input_focal(frame_infos[-1][0]))) for x in frames(chunk_image_paths, frame_infos))
+            first, last = chunk.range.start - context_start, chunk.range.end - context_start
 
             with torch.no_grad():
-                for idx, prediction in enumerate(predictions):
+                # islice: no prediction requested after the last frame of the chunk, so no window computed for nothing
+                for idx, prediction in enumerate(itertools.islice(predictions, last)):
+                    if idx < first:  # frames of the previous chunk, only there for the windows overlapping this chunk
+                        continue
                     image_path, h_ori, w_ori, pixelAspectRatio, orientation, full_shape = frame_infos[idx]
                     f_px = sequence_f_px if video else input_focal(image_path)
                     # Per image copy: the focal keys differ whether the focal is estimated or given
