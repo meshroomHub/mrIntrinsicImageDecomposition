@@ -224,6 +224,13 @@ class VideoDepth(desc.Node):
             enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
         ),
         desc.File(
+            name="depthMapZFolder",
+            label="Z Depth Map Folder",
+            description="Folder containing the Z depth maps.",
+            value="{nodeCacheFolder}/depthZ",
+            enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
+        ),
+        desc.File(
             name="depthMapColor",
             label="Colored Depth Map",
             description="Output colored depth map.",
