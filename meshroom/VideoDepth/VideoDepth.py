@@ -71,7 +71,6 @@ class VideoDepth(desc.Node):
         ),
         desc.ChoiceParam(
             name="modelSize",
-            label="Model Size",
             description="DepthPro2 model size: small (24M params), big (97M), large (334M), high (872M, best quality).",
             values=list(MODEL_PRESETS),
             value="high",
@@ -79,7 +78,6 @@ class VideoDepth(desc.Node):
         ),
         desc.ChoiceParam(
             name="inferenceMode",
-            label="Inference Mode",
             description="Image: each image is processed independently.\n"
                         "Video: images (sorted by name) are processed as a sequence with sliding windows, "
                         "giving temporally consistent depth and a single focal for the whole sequence. "
@@ -90,7 +88,6 @@ class VideoDepth(desc.Node):
         ),
         desc.IntParam(
             name="window",
-            label="Window",
             description="Video mode: number of frames processed together. Lower it if the GPU runs out of memory.",
             value=16,
             range=(2, 64, 1),
@@ -99,7 +96,6 @@ class VideoDepth(desc.Node):
         ),
         desc.IntParam(
             name="overlap",
-            label="Overlap",
             description="Video mode: number of frames shared by consecutive windows (must be lower than Window).",
             value=4,
             range=(0, 63, 1),
@@ -108,7 +104,6 @@ class VideoDepth(desc.Node):
         ),
         desc.ChoiceParam(
             name="processingResolution",
-            label="Processing Resolution",
             description="Resolution at which the images are processed: Full, Half (width and height / 2) or "
                         "Quarter (width and height / 4). Lower resolutions need less GPU memory and are faster, "
                         "the depth maps are upscaled back to the original resolution before saving.",
@@ -118,7 +113,6 @@ class VideoDepth(desc.Node):
         ),
         desc.ChoiceParam(
             name="precision",
-            label="Precision",
             description="Autocast precision used inside the deep model (bf16 and fp16 are much faster than fp32).",
             values=["bf16", "fp16", "fp32"],
             value="bf16",
@@ -127,13 +121,11 @@ class VideoDepth(desc.Node):
         ),
         desc.BoolParam(
             name="automaticFocalEstimation",
-            label="Automatic Focal Estimation",
             description="If this option is enabled, the Depth model will estimate the focal in pixels.",
             value=True,
         ),
         desc.ChoiceParam(
             name="focalEstimationMode",
-            label="Focal Estimation Mode",
             description="Select how focal is estimated. If 'Full Auto' is selected, it is estimated by the deep Network.",
             values=["Full Auto", "Metadata"],
             value="Full Auto",
@@ -172,7 +164,6 @@ class VideoDepth(desc.Node):
         ),
         desc.BoolParam(
             name="outputPointCloud",
-            label="Output Point Cloud",
             description="Save the depth map as a colored point cloud (.abc, 1 pixel out of 4 in each direction, sky removed), "
                         "displayed as points in the 3D viewer.",
             value=False,
@@ -180,7 +171,6 @@ class VideoDepth(desc.Node):
         ),
         desc.FloatParam(
             name="pointCloudMaxDistance",
-            label="Point Cloud Max Distance",
             description="Points farther than this distance (in meters, along the ray) are removed from the point cloud. "
                         "The depth map is not affected.",
             value=1000.0,
@@ -189,7 +179,6 @@ class VideoDepth(desc.Node):
         ),
         desc.FloatParam(
             name="pointCloudMaxDepthJump",
-            label="Point Cloud Max Depth Jump",
             description="Points whose distance differs from one of their 4 neighboring points by more than this ratio of their distance "
                         "are removed from the point cloud. It removes the flying pixels at depth edges. The depth map is not affected.",
             value=0.05,
@@ -198,7 +187,6 @@ class VideoDepth(desc.Node):
         ),
         desc.IntParam(
             name="blockSize",
-            label="Block Size",
             value=50,
             description="Sets the number of images to process in one chunk. If set to 0, all images are processed at once.\n"
                         "Video mode: the result does not depend on it, but each chunk also processes up to Window - 1 frames "
@@ -207,7 +195,6 @@ class VideoDepth(desc.Node):
         ),
         desc.ChoiceParam(
             name="verboseLevel",
-            label="Verbose Level",
             description="Verbosity level (fatal, error, warning, info, debug, trace).",
             values=VERBOSE_LEVEL,
             value="info",
@@ -223,7 +210,6 @@ class VideoDepth(desc.Node):
         ),
         desc.File(
             name="depthMap",
-            label="Depth Map",
             description="Output depth map.",
             semantic="image",
             value="{nodeCacheFolder}/depth/depth_<FILESTEM>.exr",
@@ -247,7 +233,6 @@ class VideoDepth(desc.Node):
         ),
         desc.File(
             name="pointCloud",
-            label="Point Cloud",
             description="Output colored point cloud.",
             value="{nodeCacheFolder}/pointCloud/pointCloud_<FILESTEM>.abc",
             enabled=lambda node: node.outputDepth.value and node.outputPointCloud.value,
