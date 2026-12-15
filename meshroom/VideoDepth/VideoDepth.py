@@ -158,7 +158,9 @@ class VideoDepth(desc.Node):
             name="outputZDepth",
             label="Output Z Depth Map",
             description="Also save the depth along the camera Z axis (the depth map is the distance along the ray, as AliceVision). "
-                        "Use it in tools expecting a Z depth, e.g. Nuke DepthToPoints.",
+                        "Use it in tools expecting a Z depth, e.g. Nuke DepthToPoints. "
+                        "It is saved in the depth.Z layer, with the source image in RGB (values and color space as the source) and the camera space normals "
+                        "(OpenGL: x right, y up, z backward), computed from the Z depth, in the N layer.",
             value=False,
             enabled=lambda node: node.outputDepth.value,
         ),
@@ -229,7 +231,7 @@ class VideoDepth(desc.Node):
         desc.File(
             name="depthMapZ",
             label="Z Depth Map",
-            description="Output depth map along the camera Z axis.",
+            description="Output depth map along the camera Z axis, in its depth.Z layer, with the source image in RGB and the camera space normals (OpenGL) in its N layer.",
             semantic="image",
             value="{nodeCacheFolder}/depthZ/depthZ_<FILESTEM>.exr",
             enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
@@ -440,8 +442,41 @@ class VideoDepth(desc.Node):
                         depth_file_path = output_file(chunk.node.depthMap, image_stem)
                         image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
                         if chunk.node.outputZDepth.value:
-                            image.writeImage(output_file(chunk.node.depthMapZ, image_stem), depth[:, :, np.newaxis],
+                            from img_proc.point_cloud import z_normals
+                            z_file_path = output_file(chunk.node.depthMapZ, image_stem)
+                            image.writeImage(z_file_path, depth[:, :, np.newaxis],
                                              h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
+                            # Rewrite as RGB source image + depth.Z + N normals, in the raw frame read back: no vector rotation for the orientation
+                            # shortcut: same focal on both axes of the raw frame (wrong for PAR != 1), as the iCam below
+                            file = oiio.ImageInput.open(z_file_path)
+                            spec = file.spec()
+                            z_pixels = file.read_image(format=oiio.FLOAT)
+                            file.close()
+                            normals = z_normals(z_pixels[:, :, 0], focallength_px)
+                            # The source values as they are (no conversion, no clipping), tagged with the source color space below
+                            rgb = image.loadImage(str(image_path[0]), applyOrientation=False, clipLow=float("-inf"), clipHigh=float("inf"),
+                                                  colorSpace=avimg.EImageColorSpace_NO_CONVERSION)[0]
+                            if rgb.shape[:2] != z_pixels.shape[:2]:
+                                raise ValueError(f"{image_path[0]} is {rgb.shape[:2]}, its Z depth map is {z_pixels.shape[:2]}.")
+                            color_attributes = ("chromaticities", "oiio:ColorSpace", "AliceVision:ColorSpace")
+                            for name in color_attributes:
+                                spec.erase_attribute(name)  # "linear" from the depth write, wrong for the RGB
+                            source = oiio.ImageInput.open(str(image_path[0]))
+                            for attribute in source.spec().extra_attribs:
+                                if attribute.name in color_attributes:
+                                    spec.attribute(attribute.name, attribute.type, attribute.value)
+                            source.close()
+                            spec.nchannels = 7
+                            spec.channelnames = ("R", "G", "B", "depth.Z", "N.X", "N.Y", "N.Z")
+                            spec.alpha_channel = -1
+                            spec.z_channel = 3
+                            spec.set_format(oiio.FLOAT)
+                            # Half for RGB and normals halves the file; the depth stays float (inf sky, precision far away)
+                            spec.channelformats = (oiio.TypeHalf,) * 3 + (oiio.TypeFloat,) + (oiio.TypeHalf,) * 3
+                            updated = oiio.ImageOutput.create(z_file_path)
+                            updated.open(z_file_path, spec)
+                            updated.write_image(np.concatenate([rgb, z_pixels[:, :, :1], normals], axis=2).astype(np.float32))
+                            updated.close()
                         # writeImage only takes string metadata: add the typed pose attributes by rewriting the file
                         file = oiio.ImageInput.open(depth_file_path)
                         spec = file.spec()

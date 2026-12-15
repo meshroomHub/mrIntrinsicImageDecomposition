@@ -34,6 +34,24 @@ def point_cloud(image_file, center, iCam, distance, max_distance, max_depth_jump
     return points, img[ys, xs].astype(np.float64) * 255.0
 
 
+def z_normals(z, focal):
+    """
+    Camera-space normals (OpenGL: x right, y up, z backward), (H, W, 3) float32, 0 where undefined (sky).
+    z: (H, W) depth along the camera Z axis, raw frame as the EXR; focal in pixels, principal point at the image center.
+    """
+    h, w = z.shape
+    z = z.astype(np.float64)
+    u, v = np.meshgrid((np.arange(w) - w / 2) / focal, (np.arange(h) - h / 2) / focal)
+    with np.errstate(invalid="ignore"):  # inf sky
+        points = np.stack([u * z, v * z, z], axis=-1)  # OpenCV camera frame
+        dv, du = np.gradient(points, axis=(0, 1))
+        n = np.cross(du, dv)
+        n *= -np.sign(np.sum(n * points, axis=-1, keepdims=True))  # face the camera
+        n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    n[~np.all(np.isfinite(n), axis=-1)] = 0
+    return (n * [1, -1, -1]).astype(np.float32)
+
+
 def save_landmarks(data, points, colors, output_path):
     """Replace the landmarks of data by the colored points and save it with its views, intrinsics and poses."""
     from pyalicevision import sfmData, sfmDataIO
