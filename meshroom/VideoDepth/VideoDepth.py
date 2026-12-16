@@ -7,15 +7,15 @@ from meshroom.core import desc
 from meshroom.core.utils import VERBOSE_LEVEL
 from pyalicevision import parallelization as avpar
 
-logger = logging.getLogger("DepthPro2")
+logger = logging.getLogger("VideoDepth")
 
-class DepthPro2BlockSize(desc.Parallelization):
+class VideoDepthBlockSize(desc.Parallelization):
     def getSizes(self, node):
         import math
 
         size = node.size
-        # Video mode needs the whole sequence in one chunk for temporal consistency
-        if node.attribute("blockSize").value and node.attribute("inferenceMode").value == "Image":
+        # Video mode chunks also process the frames of the windows overlapping their range, see processChunk
+        if node.attribute("blockSize").value:
             nbBlocks = int(math.ceil(float(size) / float(node.attribute("blockSize").value)))
             return node.attribute("blockSize").value, size, nbBlocks
         else:
@@ -51,7 +51,7 @@ def gpu_level(node):
     return desc.Level.EXTREME
 
 
-class DepthPro2(desc.Node):
+class VideoDepth(desc.Node):
     """
     This node computes metric depth, from a monocular image using the DepthPro2 deep model from Apple.
     """
@@ -60,7 +60,7 @@ class DepthPro2(desc.Node):
     gpu = gpu_level
 
     size = avpar.DynamicViewsSize("input")
-    parallelization = DepthPro2BlockSize()
+    parallelization = VideoDepthBlockSize()
 
     inputs = [
         desc.File(
@@ -71,7 +71,6 @@ class DepthPro2(desc.Node):
         ),
         desc.ChoiceParam(
             name="modelSize",
-            label="Model Size",
             description="DepthPro2 model size: small (24M params), big (97M), large (334M), high (872M, best quality).",
             values=list(MODEL_PRESETS),
             value="high",
@@ -79,7 +78,6 @@ class DepthPro2(desc.Node):
         ),
         desc.ChoiceParam(
             name="inferenceMode",
-            label="Inference Mode",
             description="Image: each image is processed independently.\n"
                         "Video: images (sorted by name) are processed as a sequence with sliding windows, "
                         "giving temporally consistent depth and a single focal for the whole sequence. "
@@ -90,7 +88,6 @@ class DepthPro2(desc.Node):
         ),
         desc.IntParam(
             name="window",
-            label="Window",
             description="Video mode: number of frames processed together. Lower it if the GPU runs out of memory.",
             value=16,
             range=(2, 64, 1),
@@ -99,7 +96,6 @@ class DepthPro2(desc.Node):
         ),
         desc.IntParam(
             name="overlap",
-            label="Overlap",
             description="Video mode: number of frames shared by consecutive windows (must be lower than Window).",
             value=4,
             range=(0, 63, 1),
@@ -108,7 +104,6 @@ class DepthPro2(desc.Node):
         ),
         desc.ChoiceParam(
             name="processingResolution",
-            label="Processing Resolution",
             description="Resolution at which the images are processed: Full, Half (width and height / 2) or "
                         "Quarter (width and height / 4). Lower resolutions need less GPU memory and are faster, "
                         "the depth maps are upscaled back to the original resolution before saving.",
@@ -118,7 +113,6 @@ class DepthPro2(desc.Node):
         ),
         desc.ChoiceParam(
             name="precision",
-            label="Precision",
             description="Autocast precision used inside the deep model (bf16 and fp16 are much faster than fp32).",
             values=["bf16", "fp16", "fp32"],
             value="bf16",
@@ -127,13 +121,11 @@ class DepthPro2(desc.Node):
         ),
         desc.BoolParam(
             name="automaticFocalEstimation",
-            label="Automatic Focal Estimation",
             description="If this option is enabled, the Depth model will estimate the focal in pixels.",
             value=True,
         ),
         desc.ChoiceParam(
             name="focalEstimationMode",
-            label="Focal Estimation Mode",
             description="Select how focal is estimated. If 'Full Auto' is selected, it is estimated by the deep Network.",
             values=["Full Auto", "Metadata"],
             value="Full Auto",
@@ -155,6 +147,16 @@ class DepthPro2(desc.Node):
             value=True,
         ),
         desc.BoolParam(
+            name="outputZDepth",
+            label="Output Z Depth Map",
+            description="Also save the depth along the camera Z axis (the depth map is the distance along the ray, as AliceVision). "
+                        "Use it in tools expecting a Z depth, e.g. Nuke DepthToPoints. "
+                        "It is saved in the depth.Z layer, with the source image in RGB (values and color space as the source) and the camera space normals "
+                        "(OpenGL: x right, y up, z backward), computed from the Z depth, in the N layer.",
+            value=False,
+            enabled=lambda node: node.outputDepth.value,
+        ),
+        desc.BoolParam(
             name="saveVisuImages",
             label="Save images for visualization",
             description="Save additional PNG images for depth map.",
@@ -162,7 +164,6 @@ class DepthPro2(desc.Node):
         ),
         desc.BoolParam(
             name="outputPointCloud",
-            label="Output Point Cloud",
             description="Save the depth map as a colored point cloud (.abc, 1 pixel out of 4 in each direction, sky removed), "
                         "displayed as points in the 3D viewer.",
             value=False,
@@ -170,7 +171,6 @@ class DepthPro2(desc.Node):
         ),
         desc.FloatParam(
             name="pointCloudMaxDistance",
-            label="Point Cloud Max Distance",
             description="Points farther than this distance (in meters, along the ray) are removed from the point cloud. "
                         "The depth map is not affected.",
             value=1000.0,
@@ -179,7 +179,6 @@ class DepthPro2(desc.Node):
         ),
         desc.FloatParam(
             name="pointCloudMaxDepthJump",
-            label="Point Cloud Max Depth Jump",
             description="Points whose distance differs from one of their 4 neighboring points by more than this ratio of their distance "
                         "are removed from the point cloud. It removes the flying pixels at depth edges. The depth map is not affected.",
             value=0.05,
@@ -188,15 +187,14 @@ class DepthPro2(desc.Node):
         ),
         desc.IntParam(
             name="blockSize",
-            label="Block Size",
             value=50,
-            description="Sets the number of images to process in one chunk. If set to 0, all images are processed at once.",
+            description="Sets the number of images to process in one chunk. If set to 0, all images are processed at once.\n"
+                        "Video mode: the result does not depend on it, but each chunk also processes up to Window - 1 frames "
+                        "before and after its images and loads the model: use large blocks (e.g. 10 x Window).",
             range=(0, 1000, 1),
-            enabled=lambda node: node.inferenceMode.value == "Image",
         ),
         desc.ChoiceParam(
             name="verboseLevel",
-            label="Verbose Level",
             description="Verbosity level (fatal, error, warning, info, debug, trace).",
             values=VERBOSE_LEVEL,
             value="info",
@@ -207,37 +205,50 @@ class DepthPro2(desc.Node):
         desc.File(
             name="output",
             label="Output Folder",
-            description="Output folder containing the normal maps saved as EXR images.",
+            description="Output folder, with a subfolder per output (depth, depthZ, visu, pointCloud, focal).",
             value="{nodeCacheFolder}",
         ),
         desc.File(
             name="depthMap",
-            label="Depth Map",
             description="Output depth map.",
             semantic="image",
-            value="{nodeCacheFolder}/depth_<FILESTEM>.exr",
+            value="{nodeCacheFolder}/depth/depth_<FILESTEM>.exr",
             enabled=lambda node: node.outputDepth.value,
+        ),
+        desc.File(
+            name="depthMapZ",
+            label="Z Depth Map",
+            description="Output depth map along the camera Z axis, in its depth.Z layer, with the source image in RGB and the camera space normals (OpenGL) in its N layer.",
+            semantic="image",
+            value="{nodeCacheFolder}/depthZ/depthZ_<FILESTEM>.exr",
+            enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
+        ),
+        desc.File(
+            name="depthMapZFolder",
+            label="Z Depth Map Folder",
+            description="Folder containing the Z depth maps.",
+            value="{nodeCacheFolder}/depthZ",
+            enabled=lambda node: node.outputDepth.value and node.outputZDepth.value,
         ),
         desc.File(
             name="depthMapColor",
             label="Colored Depth Map",
             description="Output colored depth map.",
             semantic="image",
-            value="{nodeCacheFolder}/depth_vis_<FILESTEM>.png",
+            value="{nodeCacheFolder}/visu/depth_vis_<FILESTEM>.png",
             enabled=lambda node: node.outputDepth.value and node.saveVisuImages.value,
         ),
         desc.File(
             name="pointCloud",
-            label="Point Cloud",
             description="Output colored point cloud.",
-            value="{nodeCacheFolder}/pointCloud_<FILESTEM>.abc",
+            value="{nodeCacheFolder}/pointCloud/pointCloud_<FILESTEM>.abc",
             enabled=lambda node: node.outputDepth.value and node.outputPointCloud.value,
         ),
         desc.File(
             name="Focal",
             label="Estimated Focal In Pixels",
             description="Focal used for the metric depth estimation in a JSON file.",
-            value="{nodeCacheFolder}/focal_<FILESTEM>.json",
+            value="{nodeCacheFolder}/focal/focal_<FILESTEM>.json",
         ),
         desc.File(
             name="outputSfMData",
@@ -253,7 +264,7 @@ class DepthPro2(desc.Node):
         # The chunks only write a focal JSON per image: gather them once every chunk is done
         focals = {}
         for image_path in get_image_paths_list(node.input.value):
-            with open(Path(node.output.value) / f"focal_{image_path[0].stem}.json") as f:
+            with open(output_file(node.Focal, image_path[0].stem)) as f:
                 focals[image_path[5]] = json.load(f)["focal_px"]
         save_sfm_with_focals(node.input.value, focals, node.outputSfMData.value)
 
@@ -272,6 +283,7 @@ class DepthPro2(desc.Node):
 
         import torch
         from img_proc import image
+        import itertools
         import json
         import os
         import numpy as np
@@ -290,6 +302,19 @@ class DepthPro2(desc.Node):
 
             self.get_image_paths(chunk.node)
             chunk_image_paths = self.image_paths[chunk.range.start:chunk.range.end]
+            video = chunk.node.inferenceMode.value == "Video"
+            window, overlap = chunk.node.window.value, chunk.node.overlap.value
+            if video and overlap >= window:
+                raise ValueError("Overlap must be lower than Window.")
+            # Video mode: the windows start every stride frames from the first frame of the sequence, and a frame is the
+            # cross-fade of the windows holding it only. The chunk starts at the first window holding its first frame
+            # (identical result to a single chunk), and stops once its last frame is out.
+            stride = window - overlap
+            context_start = max(0, -(-(chunk.range.start - window + 1) // stride) * stride) if video else chunk.range.start
+            nb_frames = len(self.image_paths)
+            if video and chunk.range.end > nb_frames - window:
+                # The last window is pulled back over the last Window frames: start early enough to hold them
+                context_start = min(context_start, max(0, nb_frames - window) // stride * stride)
 
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -308,9 +333,8 @@ class DepthPro2(desc.Node):
                     return image_path[1]
                 return None
 
-            video = chunk.node.inferenceMode.value == "Video"
             # The FOV estimator is only needed when the focal is estimated by the network (in Video mode, from the first image)
-            need_fov = any(input_focal(p) is None for p in (chunk_image_paths[:1] if video else chunk_image_paths))
+            need_fov = any(input_focal(p) is None for p in (self.image_paths[:1] if video else chunk_image_paths))
             models_path = os.environ["DEPTHPRO2_MODELS_PATH"]
             local = lambda uri: os.path.join(models_path, os.path.basename(uri))
             preset = PRESETS[model_name]
@@ -342,8 +366,8 @@ class DepthPro2(desc.Node):
             # Filled lazily by frames(): the video stream yields its predictions with a delay
             frame_infos = []
 
-            def frames():
-                for image_path in chunk_image_paths:
+            def frames(image_paths, frame_infos):
+                for image_path in image_paths:
                     img, h_ori, w_ori, par, orientation = image.loadImage(str(image_path[0]), applyPAR=True)
                     if video and frame_infos and img.shape != frame_infos[0][5]:
                         raise ValueError(f"Video mode needs images of the same size: {image_path[0]} is {img.shape[:2]}, "
@@ -354,18 +378,26 @@ class DepthPro2(desc.Node):
                     yield transform((np.clip(img, 0.0, 1.0) * 255).astype(np.uint8))
 
             if video:
-                if chunk.node.overlap.value >= chunk.node.window.value:
-                    raise ValueError("Overlap must be lower than Window.")
-                # One focal for the whole sequence: from the first image, or estimated over the first window
-                sequence_f_px = input_focal(chunk_image_paths[0])
-                logger.info(f"Video mode: {len(chunk_image_paths)} frames, window {chunk.node.window.value}, overlap {chunk.node.overlap.value}.")
-                predictions = model.infer_video(frames(), window=chunk.node.window.value, overlap=chunk.node.overlap.value,
-                                                f_px=net_focal(sequence_f_px), mode="buffered")
+                # One focal for the whole sequence: from the first image, or estimated over the first window of the sequence
+                # (as infer_video does, but the same for every chunk)
+                sequence_f_px = input_focal(self.image_paths[0])
+                sequence_net_f_px = net_focal(sequence_f_px)
+                if sequence_net_f_px is None:
+                    with torch.no_grad():
+                        sequence_net_f_px = model.fov.focal_length_px(torch.stack(list(frames(self.image_paths[:window], []))))
+                logger.info(f"Video mode: {len(chunk_image_paths)} frames (from frame {context_start} for the overlapping windows), "
+                            f"window {window}, overlap {overlap}.")
+                predictions = model.infer_video(frames(self.image_paths[context_start:], frame_infos), window=window, overlap=overlap,
+                                                f_px=sequence_net_f_px, mode="buffered")
             else:
-                predictions = (model.infer(x, f_px=net_focal(input_focal(frame_infos[-1][0]))) for x in frames())
+                predictions = (model.infer(x, f_px=net_focal(input_focal(frame_infos[-1][0]))) for x in frames(chunk_image_paths, frame_infos))
+            first, last = chunk.range.start - context_start, chunk.range.end - context_start
 
             with torch.no_grad():
-                for idx, prediction in enumerate(predictions):
+                # islice: no prediction requested after the last frame of the chunk, so no window computed for nothing
+                for idx, prediction in enumerate(itertools.islice(predictions, last)):
+                    if idx < first:  # frames of the previous chunk, only there for the windows overlapping this chunk
+                        continue
                     image_path, h_ori, w_ori, pixelAspectRatio, orientation, full_shape = frame_infos[idx]
                     f_px = sequence_f_px if video else input_focal(image_path)
                     # Per image copy: the focal keys differ whether the focal is estimated or given
@@ -404,23 +436,13 @@ class DepthPro2(desc.Node):
                     inverse_depth_normalized = (inverse_depth - min_invdepth_vizu) / (max_invdepth_vizu - min_invdepth_vizu)
 
                     # Write outputs
-                    outputDirPath = Path(chunk.node.output.value)
                     image_stem = Path(image_path[0]).stem
 
-                    image_stem = str(image_stem)
-
                     if focallength_px is not None:
-                        focal_file_name = "focal_" + image_stem + ".json"
-                        focal_file_path = str(outputDirPath / focal_file_name)
-                        with open(focal_file_path, "w") as f:
+                        with open(output_file(chunk.node.Focal, image_stem), "w") as f:
                             json.dump({
                                 "focal_px": float(focallength_px),
                             }, f)
-
-                    vis_file_name = "depth_vis_" + image_stem + ".png"
-                    vis_file_path = str(outputDirPath / vis_file_name)
-                    depth_file_name = "depth_" + image_stem + ".exr"
-                    depth_file_path = str(outputDirPath / depth_file_name)
 
                     optWrite = avimg.ImageWriteOptions()
                     optWrite.toColorSpace(avimg.EImageColorSpace_NO_CONVERSION)
@@ -431,7 +453,44 @@ class DepthPro2(desc.Node):
                         x, y = np.meshgrid((np.arange(w) - w / 2) / focallength_px, (np.arange(h) - h / 2) / focallength_px)
                         depth_to_write = (depth * np.sqrt(x * x + y * y + 1))[:, :, np.newaxis]
                         optWrite.exrCompressionMethod(avimg.EImageExrCompression_stringToEnum("ZIP"))  # lossless: DWAA creates inf speckles in the sky (inf depth clamped to half max) and ~2% errors
+                        depth_file_path = output_file(chunk.node.depthMap, image_stem)
                         image.writeImage(depth_file_path, depth_to_write, h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
+                        if chunk.node.outputZDepth.value:
+                            from img_proc.point_cloud import z_normals
+                            z_file_path = output_file(chunk.node.depthMapZ, image_stem)
+                            image.writeImage(z_file_path, depth[:, :, np.newaxis],
+                                             h_ori, w_ori, orientation, pixelAspectRatio, metadata, optWrite)
+                            # Rewrite as RGB source image + depth.Z + N normals, in the raw frame read back: no vector rotation for the orientation
+                            # shortcut: same focal on both axes of the raw frame (wrong for PAR != 1), as the iCam below
+                            file = oiio.ImageInput.open(z_file_path)
+                            spec = file.spec()
+                            z_pixels = file.read_image(format=oiio.FLOAT)
+                            file.close()
+                            normals = z_normals(z_pixels[:, :, 0], focallength_px)
+                            # The source values as they are (no conversion, no clipping), tagged with the source color space below
+                            rgb = image.loadImage(str(image_path[0]), applyOrientation=False, clipLow=float("-inf"), clipHigh=float("inf"),
+                                                  colorSpace=avimg.EImageColorSpace_NO_CONVERSION)[0]
+                            if rgb.shape[:2] != z_pixels.shape[:2]:
+                                raise ValueError(f"{image_path[0]} is {rgb.shape[:2]}, its Z depth map is {z_pixels.shape[:2]}.")
+                            color_attributes = ("chromaticities", "oiio:ColorSpace", "AliceVision:ColorSpace")
+                            for name in color_attributes:
+                                spec.erase_attribute(name)  # "linear" from the depth write, wrong for the RGB
+                            source = oiio.ImageInput.open(str(image_path[0]))
+                            for attribute in source.spec().extra_attribs:
+                                if attribute.name in color_attributes:
+                                    spec.attribute(attribute.name, attribute.type, attribute.value)
+                            source.close()
+                            spec.nchannels = 7
+                            spec.channelnames = ("R", "G", "B", "depth.Z", "N.X", "N.Y", "N.Z")
+                            spec.alpha_channel = -1
+                            spec.z_channel = 3
+                            spec.set_format(oiio.FLOAT)
+                            # Half for RGB and normals halves the file; the depth stays float (inf sky, precision far away)
+                            spec.channelformats = (oiio.TypeHalf,) * 3 + (oiio.TypeFloat,) + (oiio.TypeHalf,) * 3
+                            updated = oiio.ImageOutput.create(z_file_path)
+                            updated.open(z_file_path, spec)
+                            updated.write_image(np.concatenate([rgb, z_pixels[:, :, :1], normals], axis=2).astype(np.float32))
+                            updated.close()
                         # writeImage only takes string metadata: add the typed pose attributes by rewriting the file
                         file = oiio.ImageInput.open(depth_file_path)
                         spec = file.spec()
@@ -450,19 +509,23 @@ class DepthPro2(desc.Node):
                         updated.close()
                         if point_cloud:
                             save_point_cloud(point_cloud_data, image_path, iCam, pixels, chunk.node.pointCloudMaxDistance.value,
-                                             chunk.node.pointCloudMaxDepthJump.value, str(outputDirPath / ("pointCloud_" + image_stem + ".abc")))
+                                             chunk.node.pointCloudMaxDepthJump.value, output_file(chunk.node.pointCloud, image_stem))
                     if chunk.node.outputDepth.value and chunk.node.saveVisuImages.value:
                         from matplotlib import pyplot as plt
                         cmap = plt.get_cmap("turbo")
                         colored_depth = cmap(inverse_depth_normalized)[..., :3]
-                        image.writeImage(vis_file_path, colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
+                        image.writeImage(output_file(chunk.node.depthMapColor, image_stem), colored_depth, h_ori, w_ori, orientation, pixelAspectRatio, metadata)
 
-            logger.info("DepthPro2 end")
+            logger.info("VideoDepth end")
         finally:
             torch.cuda.empty_cache()
 
 
-POINT_CLOUD_STEP = 4  # 1 pixel out of 4 in each direction: ~600k points for a 4K image
+def output_file(attribute, stem):
+    """Path of the output attribute for an image, its folder created."""
+    path = Path(attribute.value.replace("<FILESTEM>", stem))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return str(path)
 
 
 def save_point_cloud(data, image_path, iCam, distance, max_distance, max_depth_jump, output_path):
@@ -471,50 +534,22 @@ def save_point_cloud(data, image_path, iCam, distance, max_distance, max_depth_j
     iCam: (3, 3) inverse camera matrix (rotation^T * K^-1) used to back-project the depth map.
     distance: (H, W, 1) distance along the ray, as read from the depth EXR (raw image frame, no orientation, no PAR).
     """
-    from pyalicevision import sfmData, sfmDataIO, geometry
-    from img_proc import image
+    from pyalicevision import sfmData, geometry
+    from img_proc.point_cloud import point_cloud, save_landmarks
     import numpy as np
 
-    h, w = distance.shape[:2]
-    ys, xs = np.mgrid[0:h:POINT_CLOUD_STEP, 0:w:POINT_CLOUD_STEP]
-    d = distance[::POINT_CLOUD_STEP, ::POINT_CLOUD_STEP, 0].astype(np.float64)
-    # Flying pixels at depth edges: largest relative jump to the 4 neighboring points (the sky jumps to inf or to the half max)
-    pad = np.pad(d, 1, mode="edge")
-    neighbors = np.stack([pad[:-2, 1:-1], pad[2:, 1:-1], pad[1:-1, :-2], pad[1:-1, 2:]])
-    with np.errstate(invalid="ignore", divide="ignore"):
-        jump = np.max(np.abs(neighbors - d) / d, axis=0)
-    # max_distance also removes the infinite sky, clamped to the half max by the storage
-    valid = np.isfinite(d) & (d > 0) & (d <= max_distance) & (jump <= max_depth_jump)
-    xs, ys, d = xs[valid], ys[valid], d[valid]
-
-    # Same back-projection as the 3D viewer for depth maps: C + normalize(iCam * p) * distance
-    rays = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64) @ np.asarray(iCam).T
-    points = np.asarray(image_path[3]) + rays / np.linalg.norm(rays, axis=1, keepdims=True) * d[:, np.newaxis]
-
-    img = image.loadImage(str(image_path[0]), applyOrientation=False)[0]  # sRGB in [0, 1], raw frame as the EXR
-    if img.shape[:2] != (h, w):
-        raise ValueError(f"Point cloud: {image_path[0]} is {img.shape[:2]}, its depth map is {(h, w)}.")
-    colors = img[ys, xs].astype(np.float64) * 255.0
-
-    landmarks = data.getLandmarks()
-    landmarks.clear()
-    for i in range(len(d)):
-        landmark = sfmData.Landmark()
-        landmark.setX(points[i])
-        landmark.setRgbVec3(colors[i])
-        landmarks[i] = landmark
-
+    points, colors = point_cloud(image_path[0], image_path[3], iCam, distance, max_distance, max_depth_jump)
     view = data.getView(image_path[5])
     add_pose = not data.existsPose(view)
     if add_pose:
         # Identity pose, as used for the depth map metadata
         data.setAbsolutePose(view.getPoseId(), sfmData.CameraPose(geometry.Pose3(np.eye(3), np.zeros(3))))
-    saved = sfmDataIO.save(data, output_path, sfmDataIO.ALL)
-    if add_pose:
-        # data is reused for the next frames: keep only the pose of the current view
-        del data.getPoses()[view.getPoseId()]
-    if not saved:
-        raise RuntimeError(f"Cannot save {output_path}.")
+    try:
+        save_landmarks(data, points, colors, output_path)
+    finally:
+        if add_pose:
+            # data is reused for the next frames: keep only the pose of the current view
+            del data.getPoses()[view.getPoseId()]
 
 
 def save_sfm_with_focals(input_path, focals, output_path):
